@@ -1,113 +1,131 @@
 // ─────────────────────────────────────────────────────────────
-// EAP / TLSSC 免重启补发（eapnr3）
+// TLSSC 0x331 断电免重启（eapnr8 · T2CAN 混合版）
 //
-// 目标固件：T2CAN Universal v3.30.3（LilyGo T2CAN · ESP32-S3）
-// 从 CARyanChan/P4can-universal-noreboot 的 eapnr4 移植：
-//   · 保留原有休眠/唤醒开窗状态机、6 字节缓存与 NVS 持久化
-//   · 总线观测与补发走 CAN B（TWAI）；0x331 走 Chassis 路由
-//   · 仅支持 Standard Model 3/Y（Banned Car + TLSSC Restore + CAN B=Chassis）
-//   · 板级引脚、MCP2515 时钟沿用 LilyGo T2CAN 原厂配置，不采用 P4 板配置
+// 综合以下开源实现：
+//   · baicyber/t2can-no-reboot（tlssc_replay.h）
+//       —— 上电即开 60 s 窗口、10 Hz 补发、600 帧上限、NVS 缓存
+//   · CARyanChan/P4can-universal-noreboot（eapnr4）
+//   · Kaiser-DMr/p4can-firmware-ban-reboot-fix（eapnr5 根因分析）
+//       —— 车端 0x331 出现只让位不结束窗口；0x331 静默 ≥6 s 才恢复补发，避免交替注入
+//   · VictorHall6055/P4can-universal-noreboot-plus（tlssc_norestart.h）
+//       —— 上电必开窗、前 5 s 20 Hz 抢占、事件重开窗、读改回发成功才让位、
+//          只走 CAN B 不依赖 CAN A
 //
-// 原有逻辑（service_settings.h: chinaRestoreEcho）：
-//   车发 0x331 → 改 byte0 低 6 位为 0x1B → 补发一帧。
-//   车机只在自己启动时读一次 DAS 配置；如果那一刻总线上没有改过的 0x331，
-//   就会锁存“封禁”，必须人工重启车机。
-//
-// 补发只在「车辆刚从休眠 / 断电醒来」时进行：
-//   1) 缓存最近一次补丁后的 0x331（固定 6 字节，与逐帧改写一致）
-//   2) 开窗时机：CHASSIS 总线安静 ≥ 10 s 之后出现第一帧报文
-//        · P4 断电上电（POWERON / BROWNOUT）视为刚经历过安静
-//        · 软件重启 / OTA / 看门狗 / 运行中切换开关都不会开窗
-//   3) 窗口内 10 Hz 补发缓存帧；车端 0x331 静默不足 6 s 时让位，
-//      交回逐帧改写路径，不与原车帧交替
-//   4) 60 s、600 帧、总线再次安静 1 s 任一到达即结束
-//   5) NVS 写入放在 loop()，不在 CAN 任务里阻塞
-//
-// eapnr2 → eapnr3 修复：
-//   · 缓存长度：eapnr2 固定按 8 字节写 NVS 并补发 8 字节 0x331，原车是 6 字节
-//   · 总线休眠时补发：eapnr2 上电后不管有没有车端报文就开始发，向休眠总线
-//     连发 60 s，会唤醒 / 拖住整车网络
-//   · P4 常电时 eapnr2 只在 P4 上电那一次补发，之后每次车辆唤醒都不补，
-//     车机仍要手动重启
-//   · 原车 0x331 间隔 > 2 s 时 eapnr2 会和车端帧交替发
-//   · 只认 CHASSIS 总线的 0x331
+// 状态机：
+//   1) 上电 CAN B 就绪 + 缓存有效 + 前提满足 → 开窗 60 s；前 5 s 20 Hz，之后 10 Hz；
+//      单窗口最多 600 帧。
+//   2) 重开窗（不限总次数，但每次都是真实事件，并受 60 s / 600 帧 / 总线活跃约束）：
+//        · CAN B 静默 ≥6 s 后恢复（车辆唤醒）
+//        · 0x331 静默 ≥6 s 后重新出现（车机重启 / 再唤醒）
+//        · CAN TX recovery epoch 变化（总线恢复）
+//        · canRecoveryWakeCount 增加（恢复监督器判定车辆唤醒）
+//        · 用户打开开关或前置开关从不满足变为满足
+//   3) 让位：车端 0x331 在 6 s 内且逐帧读改回发成功（echoOk=true）→ 只让位，不结束窗口；
+//      读改回发失败（回发被屏障/准入挡住、CAN 未就绪）→ 补发立即接管；
+//      0x331 静默 ≥6 s → 自动恢复补发。
+//   4) 总线 1 s 内没有报文时不发送，绝不向休眠中的总线补发。
+//   5) 缓存 0x331 更新后标记 dirty，由 loop() 的 eapNrService() 限流写 NVS（≤每 60 s 一次），
+//      不再只在第一次落盘，也不在 CAN 任务里写 flash。
+//   6) 0x331 只走 CAN B（TWAI）；发送条件不要求 mcpReady（CAN A 是否就绪不影响补发）。
 // ─────────────────────────────────────────────────────────────
 #pragma once
 #include <esp_system.h>
 
 #define EAP_NR_NS          "eapnr"
 #define EAP_NR_KEY_ON      "on"
-#define EAP_NR_KEY_FRAME   "frame6"   // 12 字符 hex，6 字节
-#define EAP_NR_KEY_LEGACY  "frame"    // eapnr1/2 写的 8 字节缓存，长度错误，启动时删除
+#define EAP_NR_KEY_FRAME   "frame6"   // 缓存 0x331 载荷（hex，长度 2..16 字符）
+#define EAP_NR_KEY_LEGACY  "frame"    // eapnr1/2 写的 8 字节缓存，启动时删除
 
-#define EAP_NR_DLC              6u
-#define EAP_NR_WINDOW_MS    60000u
-#define EAP_NR_PERIOD_MS      100u
-#define EAP_NR_MAX_FRAMES     600u
-#define EAP_NR_STOCK_QUIET_MS 6000u  // 车端 0x331 静默这么久才恢复补发（避免与真帧交替）
-#define EAP_NR_REARM_GAP_MS   6000u  // 窗口结束后 0x331 静默这么久 = 车机重启过，重新开窗
-#define EAP_NR_MAX_WINDOWS       3u  // 每个上电周期最多开窗次数（含首次）
-#define EAP_NR_BUS_ALIVE_MS   1000u  // 总线 1 秒内有报文才算“车醒着”
-#define EAP_NR_SLEEP_MS     10000u   // CHASSIS 安静这么久视为车辆休眠
-#define EAP_NR_DEAD_MS       1000u   // 窗口内总线安静这么久就停发
-#define EAP_NR_TICK_GAP_MS    500u   // tick 间隔超过它说明 CAN 任务暂停过，安静计时作废
+#define EAP_NR_WINDOW_MS          60000u
+#define EAP_NR_PERIOD_MS            100u
+#define EAP_NR_FAST_PERIOD_MS        50u   // 前 5 s 20 Hz 抢占
+#define EAP_NR_FAST_MS             5000u
+#define EAP_NR_MAX_FRAMES            600u
+#define EAP_NR_STOCK_QUIET_MS       6000u  // 车端 0x331 静默这么久才恢复补发
+#define EAP_NR_STOCK_GAP_MS         6000u  // 0x331 静默这么久后重现 = 车机重启
+#define EAP_NR_BUS_IDLE_REARM_MS    6000u  // CAN B 静默这么久后恢复 = 车辆唤醒
+#define EAP_NR_ASLEEP_MS           10000u
+#define EAP_NR_BUS_ALIVE_MS         1000u  // 总线 1 s 内有报文才算“车醒着”
+#define EAP_NR_TICK_GAP_MS           500u
+#define EAP_NR_PERSIST_INTERVAL_MS 60000u  // NVS 缓存落盘限流
 
 enum : uint8_t {
-  EAP_NR_ARM_NONE = 0, EAP_NR_ARM_POWERON = 1, EAP_NR_ARM_WAKE = 2, EAP_NR_ARM_REARM = 3,
+  EAP_NR_ARM_NONE = 0,
+  EAP_NR_ARM_BOOT = 1,
+  EAP_NR_ARM_WAKE = 2,
+  EAP_NR_ARM_STOCK_GAP = 3,
+  EAP_NR_ARM_EPOCH = 4,
+  EAP_NR_ARM_ENABLE = 5,
 };
 enum : uint8_t {
-  EAP_NR_END_NONE = 0, EAP_NR_END_STOCK = 1, EAP_NR_END_TIMEOUT = 2,
-  EAP_NR_END_MAX = 3, EAP_NR_END_DISABLED = 4, EAP_NR_END_BUS_QUIET = 5,
+  EAP_NR_END_NONE = 0,
+  EAP_NR_END_DISABLED = 1,
+  EAP_NR_END_TIMEOUT = 2,
+  EAP_NR_END_MAX = 3,
 };
 
 static portMUX_TYPE eapNrMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool eapNrEnabled = true;
 
-// 缓存
-static uint8_t eapNrFrame[EAP_NR_DLC] = {};
+static uint8_t eapNrFrame[8] = {};
+static volatile uint8_t eapNrFrameLen = 0;
 static volatile bool eapNrFrameValid = false;
 static volatile bool eapNrPersisted = false;
-static volatile bool eapNrPersistPending = false;
+static volatile bool eapNrPersistDirty = false;
+static uint32_t eapNrLastPersistMs = 0;
 
-// 休眠 / 唤醒检测（只在 CAN B 任务里读写）
 static bool eapNrPowerOnBoot = false;
-static bool eapNrAsleep = false;
+static volatile bool eapNrAsleep = false;
 static uint32_t eapNrQuietSinceMs = 0;
 static uint32_t eapNrLastTickMs = 0;
 static uint32_t eapNrLastRxCount = 0;
 static uint8_t eapNrResetReason = 0;
-static volatile uint32_t eapNrWakeCount = 0;
 
-// 窗口
-static volatile bool eapNrWindowActive = false;
-static volatile bool eapNrWindowDone = false;
-static volatile bool eapNrBootEligible = false;   // 本轮唤醒开过窗（App 字段名沿用 eapnr2）
-static volatile uint8_t eapNrArmReason = EAP_NR_ARM_NONE;
-static volatile uint8_t eapNrEndReason = EAP_NR_END_NONE;
+static volatile uint32_t eapNrWakeCount = 0;
+static volatile uint32_t eapNrWakeRearms = 0;
+static volatile uint32_t eapNrWindows = 0;
 static volatile uint32_t eapNrArmedMs = 0;
 static volatile uint16_t eapNrBurst = 0;
-static volatile uint8_t  eapNrWindows = 0;      // 本轮上电开过几次窗
-static volatile bool     eapNrStockHold = false; // 车端正在发，补发让位
-static volatile uint32_t eapNrStockSeqAtEnd = 0; // 上次窗口结束时的 stockRx（诊断）
-static volatile uint32_t eapNrLastBusMs = 0;      // CHASSIS 最近一次有新报文的时刻
+static volatile bool eapNrIdleLatched = false;
+static volatile bool eapNrStockGapArmed = false;
+static volatile uint32_t eapNrEpochSeen = 0;
+static volatile uint32_t eapNrWakeCountSeen = 0;
+static volatile bool eapNrArmRequest = false;
+static bool eapNrCanArmPrev = false;
+static volatile uint8_t eapNrArmReason = EAP_NR_ARM_NONE;
 
-// 统计
 static volatile uint32_t eapNrStockRx = 0;
 static volatile uint32_t eapNrStockMs = 0;
+static volatile uint32_t eapNrBusRxCount = 0;
+static volatile uint32_t eapNrLastBusMs = 0;
 static volatile uint32_t eapNrReplayOk = 0;
 static volatile uint32_t eapNrReplayFail = 0;
 static volatile uint32_t eapNrReplayBusy = 0;
 static volatile uint32_t eapNrReplaySkip = 0;
-static volatile uint32_t eapNrStockYield = 0;   // 因车端在发而让位的周期数
+static volatile uint32_t eapNrStockYield = 0;
+static volatile uint32_t eapNrEchoOk = 0;
+static volatile uint32_t eapNrEchoFail = 0;
 static volatile uint32_t eapNrLastReplayMs = 0;
 static volatile int16_t eapNrLastErr = 0;
-static volatile uint32_t eapNrBusRxCount = 0;     // CAN B 收到的帧计数（休眠/唤醒检测）
+static volatile bool eapNrLastEchoOk = false;
+static volatile bool eapNrStockHold = false;
 
 // 由 CAN B 接收路径调用：每收到一帧就记一次总线活动。
-static inline void eapNrNoteBusRx() { eapNrBusRxCount++; }
+static inline void eapNrNoteBusRx() {
+  if (eapNrBusRxCount != 0xFFFFFFFFu) eapNrBusRxCount++;
+}
 
-// 恢复开关已开且车型受支持（Model Y L 未经实车确认，不补发）。
-// T2CAN：0x331 免重启补发只走 CAN B，要求标准 3/Y 底盘拓扑且 Banned Car 也开启。
+// 由 doInjectTlsscRestore() 的结果调用：逐帧读改回发是否成功。
+static inline void eapNrNoteEcho(bool ok) {
+  eapNrLastEchoOk = ok;
+  if (ok) {
+    if (eapNrEchoOk != 0xFFFFFFFFu) eapNrEchoOk++;
+  } else {
+    if (eapNrEchoFail != 0xFFFFFFFFu) eapNrEchoFail++;
+  }
+}
+
+// T2CAN：0x331 免重启补发只走 CAN B，要求标准 3/Y 底盘拓扑。
 static bool eapNrProfileSupported() {
   return !activeProfileIsYl() &&
          activeProfileTlsscRestoreSupported() &&
@@ -119,14 +137,33 @@ static bool eapNrPrereq() {
   return bannedCar && tlsscRestoreEnabled && eapNrProfileSupported();
 }
 
-static void eapNrEnd(uint8_t reason) {
-  if (!eapNrWindowActive) return;
-  eapNrWindowActive = false;
-  eapNrWindowDone = true;
-  eapNrEndReason = reason;
+static bool eapNrCanArm() {
+  return eapNrEnabled && eapNrPrereq() && twaiReady &&
+         eapNrFrameValid && eapNrFrameLen > 0u && activeCanBIsChassis();
+}
+
+static inline bool eapNrBusAlive(uint32_t now) {
+  return eapNrLastBusMs != 0u &&
+         (uint32_t)(now - eapNrLastBusMs) <= EAP_NR_BUS_ALIVE_MS;
+}
+
+static inline bool eapNrWindowOpenAt(uint32_t now) {
+  return eapNrArmedMs != 0u &&
+         (uint32_t)(now - eapNrArmedMs) < EAP_NR_WINDOW_MS &&
+         eapNrBurst < EAP_NR_MAX_FRAMES;
+}
+
+static void eapNrArm(uint8_t reason, uint32_t now) {
+  eapNrArmedMs = now ? now : 1u;
+  eapNrBurst = 0;
+  eapNrLastReplayMs = 0;
   eapNrStockHold = false;
-  // 记下“窗口结束时车端已经发过多少帧”，重开窗口要求之后还出现过新车端帧。
-  eapNrStockSeqAtEnd = eapNrStockRx;
+  eapNrLastEchoOk = false;   // 新窗口先给补发一次机会，下一帧车端 0x331 会刷新 echoOk
+  eapNrArmRequest = false;
+  eapNrArmReason = reason;
+  if (eapNrWindows != 0xFFFFFFFFu) eapNrWindows++;
+  if (reason != EAP_NR_ARM_BOOT && eapNrWakeRearms != 0xFFFFFFFFu) eapNrWakeRearms++;
+  eapNrAsleep = false;
 }
 
 // ── NVS ───────────────────────────────────────────────────────
@@ -141,8 +178,18 @@ static void eapNrLoad() {
   const esp_reset_reason_t rr = esp_reset_reason();
   eapNrResetReason = (uint8_t)rr;
   eapNrPowerOnBoot = (rr == ESP_RST_POWERON || rr == ESP_RST_BROWNOUT);
-  // 断电上电 = 刚经历过安静，第一帧车端报文即视为唤醒。
-  eapNrAsleep = eapNrPowerOnBoot;
+  eapNrAsleep = false;
+  eapNrArmedMs = 0;
+  eapNrBurst = 0;
+  eapNrLastReplayMs = 0;
+  eapNrStockHold = false;
+  eapNrLastEchoOk = false;
+  eapNrEpochSeen = 0;
+  eapNrWakeCountSeen = canRecoveryWakeCount;
+  eapNrIdleLatched = false;
+  eapNrStockGapArmed = false;
+  eapNrArmRequest = false;
+  eapNrCanArmPrev = false;
 
   Preferences p;
   if (!p.begin(EAP_NR_NS, true)) return;
@@ -156,36 +203,56 @@ static void eapNrLoad() {
     if (w.begin(EAP_NR_NS, false)) { w.remove(EAP_NR_KEY_LEGACY); w.end(); }
   }
 
-  if (hex.length() != EAP_NR_DLC * 2) return;
-  uint8_t buf[EAP_NR_DLC] = {};
-  for (uint8_t i = 0; i < EAP_NR_DLC; i++) {
-    const int8_t a = eapNrNib(hex[i * 2]), b = eapNrNib(hex[i * 2 + 1]);
+  if (hex.length() < 2u || hex.length() > 16u || (hex.length() % 2u) != 0u) return;
+  uint8_t buf[8] = {};
+  const uint8_t n = (uint8_t)(hex.length() / 2u);
+  for (uint8_t i = 0; i < n; i++) {
+    const int8_t a = eapNrNib(hex[i * 2]);
+    const int8_t b = eapNrNib(hex[i * 2 + 1]);
     if (a < 0 || b < 0) return;
     buf[i] = (uint8_t)((a << 4) | b);
   }
   if ((buf[0] & 0x3FU) != 0x1BU) return;
-  memcpy(eapNrFrame, buf, sizeof(buf));
+  memcpy(eapNrFrame, buf, n);
+  eapNrFrameLen = n;
   eapNrFrameValid = true;
   eapNrPersisted = true;
+  eapNrPersistDirty = false;
 }
 
-// loop() 调用：把 CAN 任务标记的新缓存写进 NVS，每次上电最多一次。
+// loop() 调用：缓存变化后限流写入 NVS（不在 CAN 任务里写 flash）。
 static void eapNrService() {
-  if (!eapNrPersistPending || eapNrPersisted) return;
-  if (!eapNrEnabled || !eapNrPrereq()) return;
-  uint8_t buf[EAP_NR_DLC];
+  if (!eapNrPersistDirty) return;
+  const uint32_t now = (uint32_t)millis();
+  if (eapNrLastPersistMs != 0u &&
+      (uint32_t)(now - eapNrLastPersistMs) < EAP_NR_PERSIST_INTERVAL_MS) return;
+
+  uint8_t buf[8] = {};
+  uint8_t len = 0;
+  bool valid = false;
   portENTER_CRITICAL(&eapNrMux);
-  memcpy(buf, eapNrFrame, sizeof(buf));
-  eapNrPersistPending = false;
+  valid = eapNrFrameValid;
+  len = eapNrFrameLen > 8u ? 8u : eapNrFrameLen;
+  if (valid && len > 0u) memcpy(buf, eapNrFrame, len);
+  eapNrPersistDirty = false;
   portEXIT_CRITICAL(&eapNrMux);
-  char hex[EAP_NR_DLC * 2 + 1];
-  for (uint8_t i = 0; i < EAP_NR_DLC; i++) snprintf(hex + i * 2, 3, "%02X", buf[i]);
-  hex[EAP_NR_DLC * 2] = '\0';
+  if (!valid || len == 0u) return;
+
+  char hex[17];
+  for (uint8_t i = 0; i < len; i++)
+    snprintf(hex + i * 2, 3, "%02X", buf[i]);
+  hex[len * 2] = '\0';
+
   Preferences p;
-  if (!p.begin(EAP_NR_NS, false)) return;
+  if (!p.begin(EAP_NR_NS, false)) { eapNrPersistDirty = true; return; }
   const size_t n = p.putString(EAP_NR_KEY_FRAME, hex);
   p.end();
-  if (n > 0) eapNrPersisted = true;
+  if (n > 0u) {
+    eapNrPersisted = true;
+    eapNrLastPersistMs = now ? now : 1u;
+  } else {
+    eapNrPersistDirty = true;
+  }
 }
 
 static bool eapNrSetEnabled(bool on, const char *&note) {
@@ -194,38 +261,46 @@ static bool eapNrSetEnabled(bool on, const char *&note) {
   if (!p.begin(EAP_NR_NS, false)) { note = "nvs-open-failed"; return false; }
   const size_t n = p.putBool(EAP_NR_KEY_ON, on);
   p.end();
-  if (n == 0) { note = "nvs-write-failed"; return false; }
+  if (n == 0u) { note = "nvs-write-failed"; return false; }
   eapNrEnabled = on;
-  // 只影响下一次车辆唤醒。关闭会立刻结束正在进行的窗口；打开不会补开窗口。
-  if (!on) eapNrEnd(EAP_NR_END_DISABLED);
-  else if (eapNrFrameValid && !eapNrPersisted) eapNrPersistPending = true;
+  if (on) eapNrArmRequest = true;   // 打开开关后立即请求一次开窗
   return true;
 }
 
 // ── 观察车端 0x331 ────────────────────────────────────────────
 static void eapNrCache331(uint8_t dlc, const uint8_t *data) {
+  if (!data) return;
   const uint32_t now = (uint32_t)millis();
+  const uint32_t prevStockMs = eapNrStockMs;
   eapNrStockRx++;
   eapNrStockMs = now ? now : 1u;
+  eapNrStockHold = true;   // tick 会按 echoOk / 静默时间重新判断
 
-  // 车端 DAS 已经在发配置：补发先让位（不结束窗口）。
-  // 旧实现这里直接结束窗口，之后同一上电周期内车机再重启就再也没有补发，
-  // 车机读到“封禁”配置又重启一次 —— 这正是挂 P 档反复黑屏重启的来源。
-  eapNrStockHold = true;
+  // 0x331 静默 >=6 s 后重新出现 = 车机重启 / 再唤醒：重新开窗。
+  if (prevStockMs != 0u &&
+      (uint32_t)(now - prevStockMs) >= EAP_NR_STOCK_GAP_MS) {
+    eapNrStockGapArmed = false;
+    if (eapNrCanArm()) eapNrArm(EAP_NR_ARM_STOCK_GAP, now);
+  }
+  eapNrStockGapArmed = false;
 
-  if (dlc != EAP_NR_DLC) return;
-  uint8_t patched[EAP_NR_DLC];
-  memcpy(patched, data, EAP_NR_DLC);
+  const uint8_t n = dlc > 8u ? 8u : dlc;
+  if (n == 0u) return;
+  uint8_t patched[8] = {};
+  memcpy(patched, data, n);
   patched[0] = (uint8_t)((patched[0] & 0xC0U) | 0x1BU);
 
-  portENTER_CRITICAL(&eapNrMux);
-  const bool changed = !eapNrFrameValid || memcmp(eapNrFrame, patched, EAP_NR_DLC) != 0;
+  bool changed = (eapNrFrameLen != n) || !eapNrFrameValid;
+  for (uint8_t i = 0; i < n && !changed; i++)
+    if (eapNrFrame[i] != patched[i]) changed = true;
   if (changed) {
-    memcpy(eapNrFrame, patched, EAP_NR_DLC);
+    portENTER_CRITICAL(&eapNrMux);
+    memcpy(eapNrFrame, patched, n);
+    eapNrFrameLen = n;
     eapNrFrameValid = true;
-    if (!eapNrPersisted) eapNrPersistPending = true;
+    eapNrPersistDirty = true;   // 由 loop() 的 eapNrService() 限流落盘
+    portEXIT_CRITICAL(&eapNrMux);
   }
-  portEXIT_CRITICAL(&eapNrMux);
 }
 
 static void eapNrObserve331(const twai_message_t &f) {
@@ -234,26 +309,12 @@ static void eapNrObserve331(const twai_message_t &f) {
   eapNrCache331(f.data_length_code, f.data);
 }
 
-// ── 休眠 / 唤醒检测 ───────────────────────────────────────────
-static void eapNrArm(uint8_t reason, uint32_t now) {
-  eapNrArmReason = reason;
-  if (eapNrWindows < 0xFFu) eapNrWindows++;
-  eapNrStockHold = false;
-  eapNrBootEligible = true;
-  eapNrWindowDone = false;
-  eapNrEndReason = EAP_NR_END_NONE;
-  eapNrBurst = 0;
-  eapNrLastReplayMs = 0;
-  eapNrArmedMs = now ? now : 1u;
-  eapNrWindowActive = true;
-}
-
-// 返回本 tick CHASSIS 是否有新报文。
-static bool eapNrTrackBus(uint32_t now) {
-  if (!twaiReady || !activeCanBIsChassis()) {
+// ── 总线活动 / 休眠 / 唤醒检测 ───────────────────────────────
+static void eapNrTrackBus(uint32_t now) {
+  if (!activeCanBIsChassis()) {
     eapNrLastTickMs = 0;
     eapNrQuietSinceMs = 0;
-    return false;
+    return;
   }
   const uint32_t cnt = __atomic_load_n(&eapNrBusRxCount, __ATOMIC_RELAXED);
   // CAN 任务刚恢复或首次运行：之前没在看总线，安静计时从现在重来。
@@ -261,7 +322,7 @@ static bool eapNrTrackBus(uint32_t now) {
     eapNrLastRxCount = cnt;
     eapNrQuietSinceMs = now ? now : 1u;
     eapNrLastTickMs = now ? now : 1u;
-    return false;
+    return;
   }
   eapNrLastTickMs = now ? now : 1u;
 
@@ -269,83 +330,107 @@ static bool eapNrTrackBus(uint32_t now) {
     eapNrLastRxCount = cnt;
     eapNrQuietSinceMs = 0;
     eapNrLastBusMs = now ? now : 1u;
-    if (eapNrAsleep) {
-      eapNrAsleep = false;
-      eapNrWakeCount++;
-      // 同一批报文里车端 0x331 已经先到：DAS 已在发配置，不需要补。
-      const bool stockSeen = eapNrStockMs && (uint32_t)(now - eapNrStockMs) < EAP_NR_SLEEP_MS;
-      if (eapNrEnabled && eapNrPrereq() && !stockSeen)
-        eapNrArm(eapNrWakeCount == 1u && eapNrPowerOnBoot ? EAP_NR_ARM_POWERON : EAP_NR_ARM_WAKE, now);
+    eapNrAsleep = false;
+    if (eapNrIdleLatched) {
+      eapNrIdleLatched = false;
+      if (eapNrWakeCount != 0xFFFFFFFFu) eapNrWakeCount++;
+      // 车辆从静默中醒来：重新开窗（不依赖 POWERON / 软件重启判断）。
+      if (eapNrCanArm()) eapNrArm(EAP_NR_ARM_WAKE, now);
     }
-    return true;
+    return;
   }
-  if (eapNrQuietSinceMs == 0) eapNrQuietSinceMs = now ? now : 1u;
+  if (eapNrQuietSinceMs == 0u) eapNrQuietSinceMs = now ? now : 1u;
   const uint32_t quiet = (uint32_t)(now - eapNrQuietSinceMs);
-  if (eapNrWindowActive && quiet >= EAP_NR_DEAD_MS) eapNrEnd(EAP_NR_END_BUS_QUIET);
-  if (!eapNrAsleep && quiet >= EAP_NR_SLEEP_MS) eapNrAsleep = true;
-  return false;
+  if (quiet >= EAP_NR_BUS_IDLE_REARM_MS) eapNrIdleLatched = true;
+  if (quiet >= EAP_NR_ASLEEP_MS) eapNrAsleep = true;
 }
 
-// 窗口结束后，若 0x331 长时间静默（车机又重启了），有界地重开一次窗口。
-// 上限 EAP_NR_MAX_WINDOWS：任何上电周期都不会无限期往总线上写 0x331。
-static void eapNrMaybeRearm(uint32_t now) {
-  if (!eapNrEnabled || !eapNrPrereq()) return;
-  if (!eapNrFrameValid) return;
-  if (eapNrWindows >= EAP_NR_MAX_WINDOWS) return;
-  // 车端 0x331 至少要见过一次（否则没有可补发的形状）。
-  if (eapNrStockRx == 0u || !eapNrFrameValid) return;
-  // 总线必须是活的：车辆休眠时安静，不能往睡着的总线补发（eapnr2 的老问题）。
-  if (eapNrLastBusMs == 0u || (uint32_t)(now - eapNrLastBusMs) > EAP_NR_BUS_ALIVE_MS) return;
-  // 0x331 静默够久 = 车机重启过 / 正在重启，这时补发正好赶在它读配置之前。
-  if (eapNrStockMs == 0u || (uint32_t)(now - eapNrStockMs) < EAP_NR_REARM_GAP_MS) return;
-  eapNrArm(EAP_NR_ARM_REARM, now);
-}
-
-// ── 周期补发（CAN B 任务 service 段） ─────────────────────────
+// ── 周期补发（CAN B 任务 service 段）─────────────────────────
 static void eapNrTick() {
   const uint32_t now = (uint32_t)millis();
   eapNrTrackBus(now);
 
-  if (!eapNrWindowActive) {
-    eapNrMaybeRearm(now);
-    return;
+  // recovery epoch 变化 = 总线恢复，重新开窗。
+  const uint32_t epochNow = canTxEpochSnapshot();
+  if (epochNow != 0u) {
+    if (eapNrEpochSeen == 0u) {
+      eapNrEpochSeen = epochNow;
+    } else if (epochNow != eapNrEpochSeen) {
+      eapNrEpochSeen = epochNow;
+      if (eapNrCanArm()) eapNrArm(EAP_NR_ARM_EPOCH, now);
+    }
   }
-  if (!eapNrEnabled || !eapNrPrereq()) { eapNrEnd(EAP_NR_END_DISABLED); return; }
-  if ((uint32_t)(now - eapNrArmedMs) > EAP_NR_WINDOW_MS) { eapNrEnd(EAP_NR_END_TIMEOUT); return; }
-  if (eapNrBurst >= EAP_NR_MAX_FRAMES) { eapNrEnd(EAP_NR_END_MAX); return; }
-  if (!eapNrFrameValid) { eapNrReplaySkip++; return; }
-  // 车端在发就让位：只在 0x331 静默够久时才补发，绝不和真帧交替注入。
-  // （旧实现只在“2 秒内有帧”时让位，原车帧间隔大于 2 秒就会变成交替发。）
-  if (eapNrStockMs && (uint32_t)(now - eapNrStockMs) < EAP_NR_STOCK_QUIET_MS) {
+
+  // 恢复监督器判定车辆唤醒。
+  const uint32_t wakeNow = canRecoveryWakeCount;
+  if (wakeNow > eapNrWakeCountSeen) {
+    eapNrWakeCountSeen = wakeNow;
+    if (eapNrCanArm()) eapNrArm(EAP_NR_ARM_WAKE, now);
+  } else if (wakeNow < eapNrWakeCountSeen) {
+    eapNrWakeCountSeen = wakeNow;   // Reset Stats 清零计数，不当作唤醒
+  }
+
+  // 前置条件从不满足变为满足（用户打开被封/恢复开关）→ 请求开窗。
+  const bool canNow = eapNrCanArm();
+  if (canNow && !eapNrCanArmPrev) eapNrArmRequest = true;
+  eapNrCanArmPrev = canNow;
+
+  // 上电后 CAN B 就绪、缓存有效、总线有报文 → 首次开窗（任意复位原因）。
+  if (canNow && (eapNrArmedMs == 0u || eapNrArmRequest) && eapNrBusAlive(now)) {
+    eapNrArmRequest = false;
+    eapNrArm(eapNrArmedMs == 0u ? EAP_NR_ARM_BOOT : EAP_NR_ARM_ENABLE, now);
+  }
+
+  // 0x331 静默 ≥6 s 且总线还活着，但窗口已过期/已用尽 → 重开窗（每次静默周期只开一次）。
+  if (canNow && !eapNrWindowOpenAt(now) && !eapNrStockGapArmed &&
+      eapNrStockMs != 0u &&
+      (uint32_t)(now - eapNrStockMs) >= EAP_NR_STOCK_GAP_MS &&
+      eapNrBusAlive(now)) {
+    eapNrStockGapArmed = true;
+    eapNrArm(EAP_NR_ARM_STOCK_GAP, now);
+  }
+
+  if (!eapNrWindowOpenAt(now)) return;
+  if (!eapNrEnabled || !eapNrPrereq()) return;
+  if (!eapNrFrameValid || eapNrFrameLen == 0u) return;
+  if (!twaiReady || canTxAdministrativeHold || canUsbPassive()) return;
+  if (!eapNrBusAlive(now)) return;   // 绝不向休眠中的总线补发
+
+  // 车端自己在发且逐帧读改回发成功 → 让位（不结束窗口）；
+  // 读改回发失败 → 补发立即接管；0x331 静默 ≥6 s → 恢复补发。
+  const uint32_t stockAge = eapNrStockMs
+      ? (uint32_t)(now - eapNrStockMs) : 0xFFFFFFFFu;
+  if (stockAge < EAP_NR_STOCK_QUIET_MS && eapNrLastEchoOk) {
     eapNrStockHold = true;
-    eapNrStockYield++;
+    if (eapNrStockYield != 0xFFFFFFFFu) eapNrStockYield++;
     return;
   }
   eapNrStockHold = false;
-  if (!twaiReady || canTxAdministrativeHold || canUsbPassive()) return;
-  if (eapNrLastReplayMs && (uint32_t)(now - eapNrLastReplayMs) < EAP_NR_PERIOD_MS) return;
+
+  const uint32_t period =
+      (uint32_t)(now - eapNrArmedMs) < EAP_NR_FAST_MS
+          ? EAP_NR_FAST_PERIOD_MS : EAP_NR_PERIOD_MS;
+  if (eapNrLastReplayMs && (uint32_t)(now - eapNrLastReplayMs) < period) return;
 
   twai_message_t out = {};
   out.identifier = 0x331u;
   out.extd = 0;
   out.rtr = 0;
-  out.data_length_code = EAP_NR_DLC;
+  out.data_length_code = eapNrFrameLen;
   portENTER_CRITICAL(&eapNrMux);
-  memcpy(out.data, eapNrFrame, EAP_NR_DLC);
+  memcpy(out.data, eapNrFrame, eapNrFrameLen);
   portEXIT_CRITICAL(&eapNrMux);
 
   if (!canTxBarrierMutex || xSemaphoreTake(canTxBarrierMutex, 0) != pdTRUE) {
-    eapNrReplayBusy++;
+    if (eapNrReplayBusy != 0xFFFFFFFFu) eapNrReplayBusy++;
+    eapNrLastErr = (int16_t)ESP_ERR_TIMEOUT;
     return;
   }
   esp_err_t err = ESP_ERR_INVALID_STATE;
-  // 屏障已由本函数持有，canTxEpochSnapshot() 会再次取同一把非递归互斥锁
-  // 而必然失败并返回 0（那会让下面的 epoch!=0 恒假、补发永不发送）。
-  // 持锁期间直接读 epoch，与其它已验证的发送路径一致。
+  // 持锁期间直接读 epoch，避免 canTxEpochSnapshot() 再次取非递归锁失败。
   const uint32_t epoch = canTxBarrierState.epoch;
-  // 拿屏障期间车端帧可能已经到达并结束窗口，发送前再确认。
-  if (eapNrWindowActive && !canTxAdministrativeHold && !canUsbPassive() &&
-      twaiReady && mcpReady && activeCanBIsChassis() &&
+  if (eapNrWindowOpenAt(now) && activeCanBIsChassis() &&
+      !canTxAdministrativeHold && !canUsbPassive() && twaiReady &&
       epoch != 0u &&
       canTxBarrierAllowsMaskedPure(canTxBarrierState, epoch, CAN_TX_FRESH_VH) &&
       twaiNonSummonAdmissionOpen()) {
@@ -354,53 +439,87 @@ static void eapNrTick() {
   xSemaphoreGive(canTxBarrierMutex);
 
   eapNrLastErr = (int16_t)err;
-  if (err == ESP_ERR_TIMEOUT) { eapNrReplayBusy++; return; }
+  if (err == ESP_ERR_TIMEOUT) {
+    if (eapNrReplayBusy != 0xFFFFFFFFu) eapNrReplayBusy++;
+    return;
+  }
   eapNrLastReplayMs = now ? now : 1u;
-  eapNrBurst++;
-  if (err == ESP_OK) eapNrReplayOk++;
-  else eapNrReplayFail++;
+  if (eapNrBurst < 0xFFFFu) eapNrBurst++;
+  if (err == ESP_OK) {
+    if (eapNrReplayOk != 0xFFFFFFFFu) eapNrReplayOk++;
+  } else {
+    if (eapNrReplayFail != 0xFFFFFFFFu) eapNrReplayFail++;
+  }
 }
 
 static const char *eapNrArmName(uint8_t r) {
   switch (r) {
-    case EAP_NR_ARM_POWERON: return "poweron";
+    case EAP_NR_ARM_BOOT: return "boot";
     case EAP_NR_ARM_WAKE: return "wake";
-    case EAP_NR_ARM_REARM: return "rearm";
+    case EAP_NR_ARM_STOCK_GAP: return "stock-gap";
+    case EAP_NR_ARM_EPOCH: return "epoch";
+    case EAP_NR_ARM_ENABLE: return "enable";
     default: return "none";
   }
 }
+
 static const char *eapNrEndName(uint8_t r) {
   switch (r) {
-    case EAP_NR_END_STOCK: return "stock";
+    case EAP_NR_END_DISABLED: return "disabled";
     case EAP_NR_END_TIMEOUT: return "timeout";
     case EAP_NR_END_MAX: return "max-frames";
-    case EAP_NR_END_DISABLED: return "disabled";
-    case EAP_NR_END_BUS_QUIET: return "bus-quiet";
     default: return "";
   }
 }
 
+static uint8_t eapNrEndReasonAt(uint32_t now) {
+  if (!eapNrEnabled || !eapNrPrereq()) return EAP_NR_END_DISABLED;
+  if (eapNrArmedMs == 0u) return EAP_NR_END_NONE;
+  if (eapNrBurst >= EAP_NR_MAX_FRAMES) return EAP_NR_END_MAX;
+  if ((uint32_t)(now - eapNrArmedMs) >= EAP_NR_WINDOW_MS) return EAP_NR_END_TIMEOUT;
+  return EAP_NR_END_NONE;
+}
+
+static const char *eapNrLastErrName(int16_t err) {
+  switch ((uint16_t)err) {
+    case ESP_OK: return "OK";
+    case ESP_ERR_TIMEOUT: return "TX-busy";
+    case ESP_ERR_INVALID_STATE: return "gate-closed";
+    default: return "send-failed";
+  }
+}
+
 static String eapNrStatsJson() {
-  uint8_t buf[EAP_NR_DLC];
+  uint8_t buf[8] = {};
+  uint8_t len = 0;
+  bool valid = false;
   portENTER_CRITICAL(&eapNrMux);
-  memcpy(buf, eapNrFrame, sizeof(buf));
-  const bool valid = eapNrFrameValid;
+  valid = eapNrFrameValid;
+  len = eapNrFrameLen > 8u ? 8u : eapNrFrameLen;
+  if (valid && len > 0u) memcpy(buf, eapNrFrame, len);
   portEXIT_CRITICAL(&eapNrMux);
+
   const uint32_t now = (uint32_t)millis();
+  const bool canArm = eapNrEnabled && eapNrPrereq() && valid && len > 0u;
+  const bool windowOpen = eapNrWindowOpenAt(now);
+  const bool windowActive = canArm && windowOpen;
+  const bool windowDone = eapNrArmedMs != 0u && !windowOpen;
   uint32_t windowLeftMs = 0;
-  if (eapNrWindowActive && eapNrArmedMs != 0u &&
-      (uint32_t)(now - eapNrArmedMs) < EAP_NR_WINDOW_MS)
+  if (windowOpen)
     windowLeftMs = EAP_NR_WINDOW_MS - (uint32_t)(now - eapNrArmedMs);
+  const uint8_t endReason = eapNrEndReasonAt(now);
 
   String j = "{";
-  j += "\"version\":4";
+  j += "\"version\":5";
   j += ",\"enabled\":"; j += eapNrEnabled ? "true" : "false";
   j += ",\"supported\":"; j += eapNrProfileSupported() ? "true" : "false";
   j += ",\"prereq\":"; j += eapNrPrereq() ? "true" : "false";
   j += ",\"cacheValid\":"; j += valid ? "true" : "false";
-  j += ",\"cacheLen\":"; j += String(valid ? (unsigned)EAP_NR_DLC : 0u);
+  j += ",\"cacheLen\":"; j += String((unsigned)len);
   j += ",\"cacheHex\":\"";
-  if (valid) for (uint8_t i = 0; i < EAP_NR_DLC; i++) { char b[3]; snprintf(b, sizeof(b), "%02X", buf[i]); j += b; }
+  if (valid) for (uint8_t i = 0; i < len; i++) {
+    char b[3]; snprintf(b, sizeof(b), "%02X", buf[i]); j += b;
+  }
   j += "\",\"persisted\":"; j += eapNrPersisted ? "true" : "false";
   j += ",\"stockRx\":"; j += String((unsigned long)eapNrStockRx);
   j += ",\"stockMs\":"; j += String((unsigned long)eapNrStockMs);
@@ -408,22 +527,26 @@ static String eapNrStatsJson() {
   j += ",\"replayFail\":"; j += String((unsigned long)eapNrReplayFail);
   j += ",\"replayBusy\":"; j += String((unsigned long)eapNrReplayBusy);
   j += ",\"replaySkip\":"; j += String((unsigned long)eapNrReplaySkip);
+  j += ",\"stockYield\":"; j += String((unsigned long)eapNrStockYield);
+  j += ",\"echoOk\":"; j += String((unsigned long)eapNrEchoOk);
+  j += ",\"echoFail\":"; j += String((unsigned long)eapNrEchoFail);
+  j += ",\"lastEchoOk\":"; j += eapNrLastEchoOk ? "true" : "false";
   j += ",\"burst\":"; j += String((unsigned)eapNrBurst);
   j += ",\"lastMs\":"; j += String((unsigned long)eapNrLastReplayMs);
   j += ",\"lastErr\":"; j += String((int)eapNrLastErr);
-  j += ",\"bootEligible\":"; j += eapNrBootEligible ? "true" : "false";
-  j += ",\"windowActive\":"; j += eapNrWindowActive ? "true" : "false";
-  j += ",\"windowDone\":"; j += eapNrWindowDone ? "true" : "false";
-  j += ",\"armReason\":\""; j += eapNrArmName(eapNrArmReason);
-  j += "\",\"endReason\":\""; j += eapNrEndName(eapNrEndReason);
-  j += "\",\"asleep\":"; j += eapNrAsleep ? "true" : "false";
+  j += ",\"lastErrName\":\""; j += eapNrLastErrName(eapNrLastErr); j += "\"";
+  j += ",\"windowActive\":"; j += windowActive ? "true" : "false";
+  j += ",\"windowDone\":"; j += windowDone ? "true" : "false";
+  j += ",\"windowLeftMs\":"; j += String((unsigned long)windowLeftMs);
+  j += ",\"armReason\":\""; j += eapNrArmName(eapNrArmReason); j += "\"";
+  j += ",\"endReason\":\""; j += eapNrEndName(endReason); j += "\"";
+  j += ",\"asleep\":"; j += eapNrAsleep ? "true" : "false";
   j += ",\"wakeCount\":"; j += String((unsigned long)eapNrWakeCount);
-  j += ",\"windows\":"; j += String((unsigned)eapNrWindows);
+  j += ",\"wakeRearms\":"; j += String((unsigned long)eapNrWakeRearms);
+  j += ",\"windows\":"; j += String((unsigned long)eapNrWindows);
   j += ",\"stockHold\":"; j += eapNrStockHold ? "true" : "false";
-  j += ",\"stockYield\":"; j += String((unsigned long)eapNrStockYield);
   j += ",\"powerOnBoot\":"; j += eapNrPowerOnBoot ? "true" : "false";
   j += ",\"resetReason\":"; j += String((unsigned)eapNrResetReason);
-  j += ",\"windowLeftMs\":"; j += String((unsigned long)windowLeftMs);
   j += "}";
   return j;
 }

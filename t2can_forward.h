@@ -249,7 +249,7 @@ static bool lab3f8AutosteerGateOpen(uint32_t now);
 static bool lab3f8AnyOverrideSelected();
 static void injectDriverAssistControl(const twai_message_t &src);
 static bool injectUlcSnooze3fdMux1(const twai_message_t &src);
-static void doInjectTlsscRestore(const twai_message_t &src);
+static bool doInjectTlsscRestore(const twai_message_t &src);
 static R79RuntimeStatus r79RuntimeStatusSnapshot(uint32_t now);
 static bool r79LabTransmitShadow(const uint8_t *stock, uint32_t now, uint8_t txKind);
 static void r79LabRetryTick();

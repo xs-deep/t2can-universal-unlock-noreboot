@@ -453,7 +453,7 @@ static void canTaskMcp(void* arg) {
         stock.identifier = 0x331u;
         stock.data_length_code = 8u;
         memcpy(stock.data, rxf.data, 8u);
-        doInjectTlsscRestore(stock);
+        (void)doInjectTlsscRestore(stock);
       }
       if (partyId == 0x7FF && rxf.can_dlc == 8)
         countryOverrideObserve7ffCanA(rxf, countryRxEpoch);
@@ -712,7 +712,10 @@ static void canTaskTwai(void* arg) {
           }
           break;
         case 0x331:
-          if (activeCanBIsChassis()) doInjectTlsscRestore(f);
+          if (activeCanBIsChassis()) {
+            const bool tlsscEchoOk = doInjectTlsscRestore(f);
+            eapNrNoteEcho(tlsscEchoOk);
+          }
           break;
         // Model YL/public-DBC reference: UI_driverAssistMapData road context.
         case 0x238:

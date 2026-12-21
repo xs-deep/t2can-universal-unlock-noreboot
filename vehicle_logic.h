@@ -4102,15 +4102,15 @@ static bool injectUlcSnooze3fdMux1(const twai_message_t &src) {
 
 // ── TLSSC Restore : 0x331, CAN A on Model YL / S/X, CAN B on Standard 3/Y ──
 // Preserve byte0 bits7..6 and force its low six bits to 0x1B.
-static void doInjectTlsscRestore(const twai_message_t &src) {
-    if (!activeProfileTlsscRestoreSupported()) return;
-    if (!tlsscRestoreEnabled) return;
-    if (src.extd || src.rtr || src.data_length_code < 1) return;
+static bool doInjectTlsscRestore(const twai_message_t &src) {
+    if (!activeProfileTlsscRestoreSupported()) return true;
+    if (!tlsscRestoreEnabled) return true;
+    if (src.extd || src.rtr || src.data_length_code < 1) return true;
 
     const uint8_t patched0 = (uint8_t)((src.data[0] & 0xC0U) | 0x1BU);
-    if (patched0 == src.data[0]) return;
+    if (patched0 == src.data[0]) return true;
     if (activeProfileUsesYlTopology()) {
-      if (!mcpReady) return;
+      if (!mcpReady) return false;
       struct can_frame out = {};
       out.can_id = 0x331u;
       out.can_dlc = src.data_length_code;
@@ -4123,15 +4123,15 @@ static void doInjectTlsscRestore(const twai_message_t &src) {
         if (mcpErr == MCP2515::ERROR_OK) { mcpTxOk++; mcpTxFailConsecutive = 0; }
         else { mcpTxFail++; if (mcpTxFailConsecutive < 255u) mcpTxFailConsecutive++; }
       }
-      return;
+      return attempted && mcpErr == MCP2515::ERROR_OK;
     }
-    if (!twaiNonSummonAdmissionOpen()) return;
+    if (!twaiNonSummonAdmissionOpen()) return false;
 
     twai_message_t out = src;
     out.flags = 0;
     out.data[0] = patched0;
     const uint32_t txEpoch = canTxEpochSnapshot();
-    (void)canTxTwaiTransmit(&out, txEpoch);
+    return canTxTwaiTransmit(&out, txEpoch) == ESP_OK;
 }
 
 // ── TLSSC green-light experiment : 0x25D APP_trafficControl / Party CAN ──

@@ -2416,7 +2416,7 @@ setInterval(()=>{if(universalBootReady){pollTick(false);renderHeartbeatSnapshot(
   const card=q('eapNrSettingsCard');if(!card)return;
   const toggle=q('eapNrToggle'),stateEl=q('eapNrState'),detailEl=q('eapNrDetail');
   let online=false,busy=false;
-  const endNames={stock:'vehicle 0x331 resumed',timeout:'timeout','max-frames':'frame limit',disabled:'disabled','bus-quiet':'bus quiet'};
+  const endNames={timeout:'timeout','max-frames':'frame limit',disabled:'disabled'};
   function stateText(o){
     if(!online)return 'Firmware not reachable · state unknown';
     if(!o)return 'Waiting for firmware';
@@ -2428,7 +2428,7 @@ setInterval(()=>{if(universalBootReady){pollTick(false);renderHeartbeatSnapshot(
       if(o.stockHold)return 'Window open · vehicle is sending 0x331 · replay yields';
       return 'Replaying cached 0x331 in the wake window'+(o.windowLeftMs?' · '+(o.windowLeftMs/1000).toFixed(1)+' s left':'');
     }
-    if(o.windowDone)return 'Window ended ('+(endNames[o.endReason]||o.endReason||'—')+') · waiting for the next wake';
+    if(o.windowDone)return 'Window ended ('+(endNames[o.endReason]||o.endReason||'—')+') · waiting for a wake or 0x331 gap';
     if(o.asleep)return 'Asleep · waiting for the vehicle to wake';
     return 'Armed · waiting for the next vehicle wake';
   }
@@ -2438,7 +2438,7 @@ setInterval(()=>{if(universalBootReady){pollTick(false);renderHeartbeatSnapshot(
     if(!online||!o){stateEl.textContent=stateText(o);return}
     if(document.activeElement!==toggle)toggle.checked=!!o.enabled;
     stateEl.textContent=stateText(o);
-    if(detailEl)detailEl.textContent='Cache: '+(o.cacheValid?(o.cacheHex||'—'):'—')+' · Replay OK/Fail: '+o.replayOk+' / '+o.replayFail+' · Yield: '+o.stockYield+' · Wakes: '+o.wakeCount+' · Windows: '+o.windows+' / 3';
+    if(detailEl)detailEl.textContent='Cache: '+(o.cacheValid?(o.cacheHex||'—'):'—')+' · Replay OK/Fail: '+o.replayOk+' / '+o.replayFail+' · Yield: '+o.stockYield+' · Echo OK/Fail: '+o.echoOk+' / '+o.echoFail+' · Rearms: '+o.wakeRearms+' · Wakes: '+o.wakeCount;
   }
   async function refresh(){
     if(document.hidden)return;

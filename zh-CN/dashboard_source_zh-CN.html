@@ -2424,7 +2424,7 @@ setInterval(()=>{if(universalBootReady){pollTick(false);renderHeartbeatSnapshot(
   const card=q('eapNrSettingsCard');if(!card)return;
   const toggle=q('eapNrToggle'),stateEl=q('eapNrState'),detailEl=q('eapNrDetail');
   let online=false,busy=false;
-  const endNames={stock:'车端恢复发送',timeout:'超时','max-frames':'帧数上限',disabled:'已关闭','bus-quiet':'总线静默'};
+  const endNames={timeout:'超时','max-frames':'帧数上限',disabled:'已关闭'};
   function stateText(o){
     if(!online)return '未连接固件 · 状态未知';
     if(!o)return '等待固件上报';
@@ -2436,7 +2436,7 @@ setInterval(()=>{if(universalBootReady){pollTick(false);renderHeartbeatSnapshot(
       if(o.stockHold)return '窗口开启中 · 车辆正在发送 0x331 · 补发让位';
       return '补发窗口内正在补发缓存 0x331'+(o.windowLeftMs?' · 剩余 '+(o.windowLeftMs/1000).toFixed(1)+' 秒':'');
     }
-    if(o.windowDone)return '补发窗口已结束（'+(endNames[o.endReason]||o.endReason||'—')+'）· 等待下一次唤醒';
+    if(o.windowDone)return '补发窗口已结束（'+(endNames[o.endReason]||o.endReason||'—')+'）· 等待唤醒或 0x331 静默后重开';
     if(o.asleep)return '车辆休眠中 · 等待唤醒';
     return '已就绪 · 等待车辆唤醒';
   }
@@ -2446,7 +2446,7 @@ setInterval(()=>{if(universalBootReady){pollTick(false);renderHeartbeatSnapshot(
     if(!online||!o){stateEl.textContent=stateText(o);return}
     if(document.activeElement!==toggle)toggle.checked=!!o.enabled;
     stateEl.textContent=stateText(o);
-    if(detailEl)detailEl.textContent='缓存：'+(o.cacheValid?(o.cacheHex||'—'):'—')+' · 补发成功/失败：'+o.replayOk+' / '+o.replayFail+' · 让位：'+o.stockYield+' · 唤醒：'+o.wakeCount+' · 窗口：'+o.windows+' / 3';
+    if(detailEl)detailEl.textContent='缓存：'+(o.cacheValid?(o.cacheHex||'—'):'—')+' · 补发成功/失败：'+o.replayOk+' / '+o.replayFail+' · 让位：'+o.stockYield+' · 回显成功/失败：'+o.echoOk+' / '+o.echoFail+' · 重开：'+o.wakeRearms+' · 唤醒：'+o.wakeCount;
   }
   async function refresh(){
     if(document.hidden)return;
