@@ -702,6 +702,7 @@ body.t2-2027 .panel{scroll-padding-bottom:calc(100px + env(safe-area-inset-botto
 <div class="listrow clickable modelSMenuHidden" data-panel="panelUlc"><div><div class="listkey">变道</div><div class="listdesc" id="setAlcDesc">非高速公路变道</div></div><span class="chev">›</span></div>
 <div class="listrow clickable modelSMenuHidden" data-panel="panelContinuousAp" id="continuousApSettingsRow"><div><div class="listkey">连续 AP（实验性）</div><div class="listdesc" id="continuousApDesc">收到转向灯变道信号后重新接入 AP。</div></div><span class="chev">›</span></div>
 <div class="listrow clickable" data-panel="panelR79ApControl"><div><div class="listkey">R79 AP 控制</div><div class="listdesc">在 AP 期间阻止或延迟 R79。</div></div><span class="chev">›</span></div>
+<div class="listrow clickable" data-panel="panelLighting" id="lightingSettingsRow"><div><div class="listkey">灯光功能</div><div class="listdesc">远光与灯光设置</div></div><span class="chev">›</span></div>
 </section>
 <div class="sectionhead"><div class="sectiontitle">系统</div><div class="sectionnote">T-2CAN</div></div>
 <section class="card">
@@ -724,6 +725,7 @@ body.t2-2027 .panel{scroll-padding-bottom:calc(100px + env(safe-area-inset-botto
 <div class="softNote" id="eapNrDetail">缓存补丁后的 0x331，车辆唤醒后提前补发。仅支持标准 Model 3/Y，需同时开启「被封车辆」与「TLSSC 恢复」。</div>
 </section>
 </main>
+<section class="panel" id="panelLighting"><div class="panelin"><div class="paneltop"><button aria-label="返回" class="backbtn"><svg aria-hidden="true" class="backIcon" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"></path></svg></button><div class="paneltitle">设置</div></div><div class="panelHero">灯光功能</div><div class="panelSub">远光与灯光设置</div><section class="card"><div class="labControlRow"><div><div class="labControlTitle">AP 强制远光</div><div class="labControlSub">AP 期间启用后，向外推一下拨杆强制远光；再推一次停止并恢复自适应远光。</div></div><label class="toggle"><input aria-label="AP 强制远光" id="lightingAp" type="checkbox" disabled/><span class="track"></span></label></div><div class="labControlRow"><div><div class="labControlTitle">脉冲远光手势（拉 3 次）</div><div class="labControlSub">3 秒内向左拨杆拉 3 次开启 70 ms 远光爆闪；再拉一次停止。</div></div><label class="toggle"><input aria-label="脉冲远光手势" id="lightingStrobeGesture" type="checkbox" disabled/><span class="track"></span></label></div><div class="labControlRow"><div><div class="labControlTitle">脉冲远光（立即）</div><div class="labControlSub">手动开关 70 ms 远光爆闪；仅本次有效，不会开机自动开启。</div></div><label class="toggle"><input aria-label="脉冲远光" id="lightingStrobeActive" type="checkbox" disabled/><span class="track"></span></label></div><div class="labControlRow"><div><div class="labControlTitle">动态刹车灯</div><div class="labControlSub">踩下踏板时闪烁刹车灯。</div></div><select aria-label="动态刹车灯" class="selectArrow labSelect" id="lightingBrake" disabled><option value="0">关闭</option><option value="1">轻踩</option><option value="2">重踩</option></select></div></section><div class="softNote" id="lightingStatus" role="status">加载中…</div></div></section>
 <section class="panel" id="panelBatteryPreheat"><div class="panelin"><div class="paneltop"><button aria-label="返回" class="backbtn"><svg aria-hidden="true" class="backIcon" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"></path></svg></button><div class="paneltitle">设置</div></div><div class="panelHero">电池预热</div><div class="panelSub">预热电池并查看热状态。</div><section class="card">
 <div class="listrow"><div><div class="listkey">电池预热</div><div class="listdesc" id="preheatDesc">充电前预热</div></div><div class="preheatRight"><span class="preheatState" id="preheatStatus" role="status">正在载入…</span><label class="toggle"><input id="preheatToggle" type="checkbox" disabled/><span class="track"></span></label></div></div>
 <div class="listrow" id="preheatTargetRow"><div><div class="listkey">自动关闭温度</div><div class="listdesc" id="preheatTargetDesc">达到平均温度后停止</div></div><select aria-label="预热自动停止目标温度" class="selectArrow labSelect" id="preheatTargetC"><option value="20.0">20.0 °C</option><option value="25.0">25.0 °C</option><option value="30.0">30.0 °C</option><option value="35.0">35.0 °C</option><option value="40.0" selected>40.0 °C</option><option value="45.0">45.0 °C</option><option value="50.0">50.0 °C</option></select></div>
@@ -2075,6 +2077,11 @@ setInterval(()=>{
 
 const pollLast={preheat:0,serviceMode:0,fsdLab:0,driverMonitoringRecovery:0,isaSuppressionRecovery:0,nag:0,blink:0,sum:0,sys:0,s3:0,ulc:0,autoLc:0,country:0,r79:0,humanLab:0,pedalMap:0,homeSnap:0,settingsSnap:0,heartbeat:0};
 function activePanelId(){return document.querySelector('.panel.show')?.id||''}
+let lightingSaved=null,lightingBusy=false,lightingGeneration=0;
+function renderLighting(s){const supported=!!s?.supported;$('lightingAp').checked=!!s?.apForcedHighBeam;$('lightingAp').disabled=lightingBusy||!supported||!s||!s.stalkSupported;$('lightingStrobeGesture').checked=!!s?.strobeGesture;$('lightingStrobeGesture').disabled=lightingBusy||!supported||!s||!s.stalkSupported;$('lightingStrobeActive').checked=!!s?.strobeActive;$('lightingStrobeActive').disabled=lightingBusy||!supported||!s||!s.stalkSupported;$('lightingBrake').value=String(s?.dynamicBrakeMode??0);$('lightingBrake').disabled=lightingBusy||!supported||!s;}
+async function fetchLighting(){const g=lightingGeneration;try{const s=await jget('/api/lighting/stats');if(lightingBusy||g!==lightingGeneration)return;lightingSaved=s;renderLighting(s);$('lightingStatus').textContent=!s.supported?'仅支持标准 Model 3/Y（BODY + CHASSIS）拓扑。':s.strobeActive?'脉冲远光已开启':s.running?'AP 强制远光已激活':!s.stalkSupported?'AP 强制远光需要拨杆车型。':s.apForcedHighBeam?'已允许 · AP 期间向外推拨杆开始':'就绪';}catch(e){if(lightingBusy||g!==lightingGeneration)return;lightingSaved=null;renderLighting(null);$('lightingStatus').textContent='控制器不可用';}}
+async function updateLighting(key){if(lightingBusy||!lightingSaved)return;const value=key==='apForcedHighBeam'?($('lightingAp').checked?'1':'0'):key==='strobeGesture'?($('lightingStrobeGesture').checked?'1':'0'):key==='strobeActive'?($('lightingStrobeActive').checked?'1':'0'):$('lightingBrake').value;lightingBusy=true;lightingGeneration++;renderLighting(lightingSaved);try{lightingSaved=await featurePostJson('/api/lighting/update?'+key+'='+value);$('lightingStatus').textContent='已保存';}catch(e){try{lightingSaved=await jget('/api/lighting/stats')}catch(x){lightingSaved=null}$('lightingStatus').textContent='更新失败';}finally{lightingBusy=false;lightingGeneration++;renderLighting(lightingSaved);}}
+$('lightingAp').onchange=()=>updateLighting('apForcedHighBeam');$('lightingBrake').onchange=()=>updateLighting('dynamicBrakeMode');$('lightingStrobeGesture').onchange=()=>updateLighting('strobeGesture');$('lightingStrobeActive').onchange=()=>updateLighting('strobeActive');
 function pollDue(k,ms,fn,now,force=false){if(force||now-pollLast[k]>=ms){pollLast[k]=now;fn()}}
 function pollTick(force=false){
   if(otaUploading||downloadInProgress||document.hidden)return;
@@ -2089,6 +2096,7 @@ function pollTick(force=false){
     else if(p==='panelDevice'||p==='panelDeviceDiag'||p==='panelPair')pollDue('s3',800,fetchS3,now,force);
     else if(p==='panelOta'||p==='panelAbout')pollDue('sys',2500,fetchSys,now,force);
     else if(p==='panelServiceModeSettings')pollDue('serviceMode',1500,fetchServiceMode,now,force);
+    else if(p==='panelLighting')pollDue('lighting',800,fetchLighting,now,force);
     else if(p==='panelBatteryPreheat')pollDue('preheat',1500,fetchPreheat,now,force);
     else if(p==='panelFsdVisualisation')pollDue('fsdLab',1000,fetchFsdLab,now,force);
     else if(p==='panelContinuousAp')pollDue('continuousAp',800,fetchContinuousAp,now,force);
@@ -2258,6 +2266,7 @@ setInterval(()=>{if(universalBootReady){pollTick(false);renderHeartbeatSnapshot(
     featureStatus=f;s3xyEnabled=!!f.s3xy;if(r79ApSaved)renderR79ApControl(r79ApSaved);if(visionControlSaved)renderVisionControlLab(visionControlSaved);
 
     q('batteryPreheatSettingsRow')?.classList.toggle('hiddenByProfile',!f.preheatSupported);
+    q('lightingSettingsRow')?.classList.toggle('hiddenByProfile',!f.lightingSupported);
     q('s3xyFeatureToggle').checked=s3xyEnabled;q('s3xyFeatureDesc').textContent="使用 S3XY 按键执行已分配的车辆操作。";q('devicesNavBtn')?.classList.toggle('hiddenByProfile',!s3xyEnabled);q('bottomNav')?.classList.toggle('devicesHidden',!s3xyEnabled);
     if(!s3xyEnabled&&currentPage==='devices')showPage('settings');
     q('doorCancelToggle').checked=!!f.doorCancel;q('doorCancelDesc').textContent="按下前车门开启按键可取消变道。";

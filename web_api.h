@@ -2853,6 +2853,7 @@ static String v3FeaturePolicyJson() {
   jw.boolean("tlsscRestore", tlsscRestoreEnabled);
   jw.boolean("tlsscRestoreSupported", activeProfileTlsscRestoreSupported());
   jw.boolean("bannedSupported", activeProfileBannedCarSupported());
+  jw.boolean("lightingSupported", lightingSupported());
   jw.boolean("s3xy", s3xyBluetoothMasterIsEnabled());
   jw.finish();
   return j;
@@ -3285,6 +3286,8 @@ static void httpEapNrUpdate() {
   }
   httpEapNrStats();
 }
+
+#include "lighting/lighting_web.h"
 
 static void httpFeatureS3xy() {
   bool enabled;
@@ -5952,6 +5955,8 @@ static void webTask(void *arg) {
     server.on("/api/features/tlssc-restore", HTTP_POST, httpFeatureTlsscRestore);
     server.on("/api/service-mode/stats", HTTP_GET, httpEapNrStats);
     server.on("/api/service-mode/eapnr", HTTP_POST, httpEapNrUpdate);
+    server.on("/api/lighting/stats", HTTP_GET, httpLightingStats);
+    server.on("/api/lighting/update", HTTP_POST, httpLightingUpdate);
     server.on("/api/features/preheat", HTTP_POST, httpFeaturePreheat);
     server.on("/api/preheat/stats", HTTP_GET, httpPreheatStats);
     server.on("/api/preheat/set", HTTP_POST, httpPreheatSet);

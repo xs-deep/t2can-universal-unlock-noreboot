@@ -79,6 +79,7 @@
 #include "can_busoff_persistence.h"
 #include "vehicle_logic.h"
 #include "eap_norestart.h"
+#include "lighting/lighting_runtime.h"
 #include "continuous_ap_runtime.h"
 #include "preheat_runtime.h"
 #include "web_api.h"
@@ -216,6 +217,7 @@ void setup() {
   nvsSchemaFinalize();
   canBusOffPersistenceLoad();
   eapNrLoad();
+  lightingSettingsLoad();
   if (labMenuEnabled) {
     researchCaptureInit();
     driverMonitorCaptureInit();
